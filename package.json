@@ -1,0 +1,20 @@
+{
+  "name": "jdb-brothers-site",
+  "version": "1.0.0",
+  "description": "Marketing site and enquiry backend for JDB Brothers",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED",
+  "private": true,
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.4.1",
+    "nodemailer": "^6.9.16"
+  }
+}
