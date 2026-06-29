@@ -1,20 +1,5 @@
 'use strict';
 
-/**
- * JDB Brothers — marketing site + enquiry backend.
- *
- * Responsibilities:
- *  - Serve the static single-page site from /public.
- *  - Accept enquiry form submissions at POST /api/enquiry.
- *  - Validate input, drop obvious spam (honeypot + rate limit).
- *  - Persist every genuine lead to data/leads.ndjson (one JSON object per line).
- *  - Email the JDB Brothers inbox and send the enquirer a confirmation.
- *
- * The app runs with no configuration at all: with no SMTP settings it still
- * saves and logs every lead, so it is safe to demo immediately. Add the SMTP
- * variables from .env.example to switch email on.
- */
-
 require('dotenv').config();
 
 const path = require('path');
@@ -23,7 +8,6 @@ const fsp = require('fs/promises');
 const crypto = require('crypto');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
-const nodemailer = require('nodemailer');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -40,26 +24,35 @@ if (String(process.env.TRUST_PROXY) === '1') app.set('trust proxy', 1);
 app.use(express.json({ limit: '16kb' }));
 app.use(express.static(PUBLIC_DIR));
 
-/* ----------------------------- email transport ---------------------------- */
-
-let transporter = null;
-if (process.env.SMTP_HOST) {
-  transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT) || 587,
-    secure: String(process.env.SMTP_SECURE) === 'true',
-    auth: process.env.SMTP_USER
-      ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
-      : undefined,
-  });
-  transporter.verify()
-    .then(() => console.log('[mail] SMTP transport ready (' + process.env.SMTP_HOST + ')'))
-    .catch((err) => console.warn('[mail] SMTP verify failed:', err.message));
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+if (RESEND_API_KEY) {
+  console.log('[mail] Resend API key found — emails enabled.');
 } else {
-  console.log('[mail] No SMTP_HOST set — emails disabled. Leads are still saved to data/leads.ndjson.');
+  console.log('[mail] No RESEND_API_KEY set — emails disabled. Leads are still saved to data/leads.ndjson.');
 }
 
-/* -------------------------------- helpers ---------------------------------- */
+async function sendViaResend({ to, replyTo, subject, text, html }) {
+  const res = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${RESEND_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: MAIL_FROM,
+      to: [to],
+      reply_to: replyTo || undefined,
+      subject,
+      text,
+      html,
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    throw new Error(`Resend API error ${res.status}: ${body}`);
+  }
+  return res.json();
+}
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
@@ -91,16 +84,14 @@ async function saveLead(lead) {
 }
 
 async function sendEmails(lead) {
-  if (!transporter) return;
+  if (!RESEND_API_KEY) return;
   const safe = {
     name: escapeHtml(lead.name),
     email: escapeHtml(lead.email),
     goal: escapeHtml(lead.goal || '—'),
   };
 
-  // 1) Notify the JDB Brothers inbox
-  const notify = transporter.sendMail({
-    from: MAIL_FROM,
+  const notify = sendViaResend({
     to: MAIL_TO,
     replyTo: lead.email,
     subject: `New enquiry: ${lead.name}`,
@@ -117,9 +108,7 @@ async function sendEmails(lead) {
       `<p style="font-family:system-ui,sans-serif;color:#666;font-size:13px">Received ${lead.receivedAt}. Just hit reply to respond to them directly.</p>`,
   });
 
-  // 2) Auto-reply to the enquirer
-  const reply = transporter.sendMail({
-    from: MAIL_FROM,
+  const reply = sendViaResend({
     to: lead.email,
     subject: 'Thanks for your enquiry — JDB Brothers',
     text:
@@ -138,7 +127,6 @@ async function sendEmails(lead) {
       `<p>Speak soon,<br>The JDB Brothers team</p></div>`,
   });
 
-  // Best effort: a failed send must not lose a lead we have already saved.
   const results = await Promise.allSettled([notify, reply]);
   results.forEach((r, i) => {
     if (r.status === 'rejected') {
@@ -147,11 +135,9 @@ async function sendEmails(lead) {
   });
 }
 
-/* --------------------------------- routes ---------------------------------- */
-
 const enquiryLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000, // 10 minutes
-  max: 5,                   // 5 submissions per IP per window
+  windowMs: 10 * 60 * 1000,
+  max: 5,
   standardHeaders: true,
   legacyHeaders: false,
   message: { ok: false, error: 'Too many submissions. Please try again later.' },
@@ -162,8 +148,6 @@ app.get('/api/health', (_req, res) => res.json({ ok: true, time: new Date().toIS
 app.post('/api/enquiry', enquiryLimiter, async (req, res) => {
   const body = req.body || {};
 
-  // Honeypot: real users never see or fill the "website" field. If it has a
-  // value, silently accept (so bots think they succeeded) but drop it.
   if ((body.website || '').trim() !== '') {
     console.warn('[spam] honeypot triggered — dropped submission');
     return res.json({ ok: true });
@@ -188,13 +172,11 @@ app.post('/api/enquiry', enquiryLimiter, async (req, res) => {
     return res.status(500).json({ ok: false, error: 'Could not save your enquiry. Please try again.' });
   }
 
-  // Lead is safely stored; email is best-effort and never blocks success.
   sendEmails(lead).catch((err) => console.error('[mail] unexpected error:', err.message));
 
   return res.json({ ok: true });
 });
 
-// Static-site fallback: send index.html for any non-API GET (refresh / deep links).
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api/')) return next();
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
